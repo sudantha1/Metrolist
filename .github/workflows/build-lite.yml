@@ -1,0 +1,98 @@
+name: Build Metrolist Lite APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-lite:
+    name: Build arm64-v8a Lite APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Java 25 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses
+        shell: bash
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Set up Gradle Cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Izzy (Lite) Release APK
+        shell: bash
+        env:
+          LASTFM_API_KEY: ""
+          LASTFM_SECRET: ""
+        run: |
+          chmod +x gradlew
+          ./gradlew :androidApp:assembleIzzy \
+            --no-daemon \
+            --max-workers="$(nproc)" \
+            "-Dorg.gradle.jvmargs=-Xmx5g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8" \
+            -x :androidApp:lintVitalIzzy
+
+      - name: Compress and Sign APK
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          APK_SRC=$(find androidApp/build/outputs/apk/izzy -name "*.apk" | head -n 1)
+          test -f "$APK_SRC" || { echo "APK not found!" >&2; exit 1; }
+
+          TOOLS_DIR=$(dirname "$(ls -d "$ANDROID_HOME"/build-tools/*/zipalign | tail -n 1)")
+          OUT_APK="dist/Metrolist-Lite-arm64.apk"
+
+          "$TOOLS_DIR/zipalign" -f -z 4 "$APK_SRC" "$OUT_APK" || "$TOOLS_DIR/zipalign" -f 4 "$APK_SRC" "$OUT_APK"
+
+          if [[ -n "$KEYSTORE_BASE64" ]]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            KS_PATH="$RUNNER_TEMP/release.jks"
+            KS_PASS="$KEYSTORE_PASSWORD"
+            K_ALIAS="$KEY_ALIAS"
+            K_PASS="$KEY_PASSWORD"
+          else
+            KS_PATH="$RUNNER_TEMP/temp.jks"
+            KS_PASS="metrolistlite123"
+            K_ALIAS="metrolistlite"
+            K_PASS="metrolistlite123"
+            keytool -genkeypair -v -keystore "$KS_PATH" -storepass "$KS_PASS" \
+              -alias "$K_ALIAS" -keypass "$K_PASS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=MetrolistLite, OU=Personal, O=Personal, L=Colombo, ST=WP, C=LK"
+          fi
+
+          "$TOOLS_DIR/apksigner" sign \
+            --ks "$KS_PATH" \
+            --ks-key-alias "$K_ALIAS" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$K_PASS" \
+            --v4-signing-enabled false \
+            "$OUT_APK"
+
+          "$TOOLS_DIR/apksigner" verify --verbose "$OUT_APK"
+          ls -lh "$OUT_APK"
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Metrolist-Lite-arm64
+          path: dist/Metrolist-Lite-arm64.apk
+          retention-days: 7
